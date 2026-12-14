@@ -1,6 +1,8 @@
 services:
   php-lint:
-    image: php:8.1-cli
+    image: compucorp/php-fpm.civicrm:8.3
+    platform: linux/amd64
+    user: root
     volumes:
       - .:/extension
     working_dir: /extension

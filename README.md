@@ -1,6 +1,6 @@
 # Payment Processing Core
 
-![Build Status](https://github.com/compucorp/io.compuco.paymentprocessingcore/workflows/Tests/badge.svg)
+[![Tests](https://github.com/compucorp/io.compuco.paymentprocessingcore/actions/workflows/unit-test.yml/badge.svg)](https://github.com/compucorp/io.compuco.paymentprocessingcore/actions/workflows/unit-test.yml)
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)
 
 Generic payment processing infrastructure for CiviCRM - provides foundational services for payment attempt tracking and webhook event management across multiple payment processors.
@@ -18,8 +18,8 @@ Payment Processing Core centralizes payment processing logic that was previously
 
 ## Requirements
 
-- **PHP:** 8.1+ (7.4+ minimum)
-- **CiviCRM:** 6.4.1+
+- **PHP:** 8.1 or later
+- **CiviCRM:** 5.75 or later
 - **Database:** MySQL 5.7+ / MariaDB 10.3+
 
 ## Installation
@@ -194,7 +194,9 @@ No additional configuration required.
 ./scripts/run.sh phpstan-changed
 ```
 
-### Testing
+### Running the tests
+
+`./scripts/run.sh setup` builds a Drupal 7 site with CiviCRM 6.4.1 in Docker (`compucorp/php-fpm.civicrm:8.3` and MySQL 8.0). Then:
 
 ```bash
 # Run all tests
@@ -203,6 +205,8 @@ No additional configuration required.
 # Run specific test
 ./scripts/run.sh test tests/phpunit/Civi/Api4/PaymentAttemptTest.php
 ```
+
+Both commands run `phpunit9` inside the container. On every pull request, GitHub Actions runs the same suite with PHPUnit 9 on CiviCRM 6.4.1 and PHP 8.3 (`.github/workflows/unit-test.yml`), along with PHPStan and phpcs.
 
 ### Code Quality
 
