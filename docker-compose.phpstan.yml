@@ -1,6 +1,8 @@
 services:
   phpstan:
-    image: composer:2
+    image: compucorp/php-fpm.civicrm:8.3
+    platform: linux/amd64
+    user: root
     volumes:
       - .:/app
     working_dir: /app

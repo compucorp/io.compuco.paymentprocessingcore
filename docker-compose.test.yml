@@ -16,8 +16,9 @@ services:
       - /var/lib/mysql:rw,noexec,nosuid,size=1024m
 
   civicrm:
-    image: compucorp/php-fpm.civicrm:8.1
+    image: compucorp/php-fpm.civicrm:8.3
     platform: linux/amd64
+    user: root
     working_dir: /extension
     volumes:
       - civicrm-site:/build
