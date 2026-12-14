@@ -47,8 +47,8 @@ echo "📦 Installing required PHP extensions..."
 PHP_VERSION=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
 apt update && apt install -y php${PHP_VERSION}-bcmath || echo "bcmath extension may already be installed"
 
-echo "⬇️ Downgrading Composer to 2.2.5..."
-composer self-update 2.2.5
+echo "⬇️ Downgrading Composer to 2.2.24..."
+composer self-update 2.2.24
 
 echo "🗄️ Configuring MySQL..."
 echo "SET GLOBAL sql_mode=(SELECT REPLACE(@@sql_mode,'ONLY_FULL_GROUP_BY',''));" | mysql -u root --password=root --host=mysql
