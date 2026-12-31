@@ -148,7 +148,7 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
     $contributionId = $this->createPendingContribution();
 
     $this->expectException(ContributionCompletionException::class);
-    $this->expectExceptionMessage("status is 'Cancelled', expected 'Pending'");
+    $this->expectExceptionMessage("status is 'Cancelled', expected 'Pending' or 'Partially paid'");
 
     // Mark as Cancelled first
     Contribution::update(FALSE)
@@ -423,6 +423,158 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests the rest of a part-paid contribution can be paid by card.
+   */
+  public function testCompletesPartiallyPaidContribution(): void {
+    $processorId = $this->createPaymentProcessor();
+    $contributionId = $this->createPayLaterContribution(10.00);
+    $this->recordManualPayment($contributionId, 7.00);
+
+    $result = $this->service->complete($contributionId, 'ch_test_rest', 0.30, FALSE, $processorId, 3.00);
+
+    $this->assertFalse($result['already_completed']);
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame([7.00, 3.00], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
+   * Tests what is still owed is recorded when the caller does not know the amount.
+   */
+  public function testRecordsOutstandingAmountWhenAmountIsNotGiven(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+    $this->recordManualPayment($contributionId, 7.10);
+
+    $this->service->complete($contributionId, 'ch_test_outstanding', NULL, FALSE);
+
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame([7.10, 2.90], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
+   * Tests a payment that does not cover what is owed is recorded once, and leaves the rest owed.
+   */
+  public function testPaymentBelowOutstandingAmountIsRecordedOnce(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+
+    $first = $this->service->complete($contributionId, 'ch_test_part', NULL, FALSE, NULL, 4.00);
+    $second = $this->service->complete($contributionId, 'ch_test_part', NULL, FALSE, NULL, 4.00);
+
+    $this->assertFalse($first['already_completed']);
+    $this->assertTrue($second['already_completed']);
+    $this->assertSame('Partially paid', $this->getStatusName($contributionId));
+    $this->assertSame([4.00], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
+   * Tests an amount above what is owed is recorded in full, so no money taken is lost.
+   *
+   * It happens when staff record a payment while the donor has the payment page open.
+   */
+  public function testRecordsWholeAmountWhenMoreThanOutstandingIsTaken(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+    $this->recordManualPayment($contributionId, 7.00);
+
+    $this->service->complete($contributionId, 'ch_test_more', NULL, FALSE, NULL, 10.00);
+
+    $this->assertSame([7.00, 10.00], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
+   * Tests a pay later contribution gets one payment when its method is not the processor's one.
+   *
+   * Contribution.completetransaction records the payment, its reversal and the payment again.
+   */
+  public function testPayLaterContributionWithAnotherMethodGetsOnePayment(): void {
+    $processorId = $this->createPaymentProcessor();
+    $contributionId = $this->createPayLaterContribution(10.00, 'EFT');
+    $this->assertNotSame(
+      $this->getPaymentInstrumentId('civicrm_payment_processor', $processorId),
+      $this->getPaymentInstrumentId('civicrm_contribution', $contributionId)
+    );
+
+    $this->service->complete($contributionId, 'ch_test_one_payment', 0.30, FALSE, $processorId, 10.00);
+
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame([10.00], $this->getPaymentAmounts($contributionId));
+    $this->assertEquals([$processorId], $this->getRecordedPaymentProcessorIds($contributionId));
+    $this->assertSame(
+      $this->getPaymentInstrumentId('civicrm_payment_processor', $processorId),
+      $this->getPaymentInstrumentId('civicrm_contribution', $contributionId)
+    );
+  }
+
+  /**
+   * Tests the fee is recorded on a pay later contribution.
+   */
+  public function testRecordsFeeAmountOnPayLaterContribution(): void {
+    $contributionId = $this->createPayLaterContribution(100.00);
+
+    $this->service->complete($contributionId, 'ch_test_pay_later_fee', 3.20, FALSE);
+
+    $contribution = Contribution::get(FALSE)
+      ->addSelect('fee_amount', 'net_amount')
+      ->addWhere('id', '=', $contributionId)
+      ->execute()
+      ->first() ?? [];
+
+    $this->assertEquals(3.20, $contribution['fee_amount']);
+    $this->assertEquals(96.80, $contribution['net_amount']);
+  }
+
+  /**
+   * Tests an online contribution is not taken out of Accounts Receivable, where it never was.
+   */
+  public function testOnlineContributionDoesNotTouchAccountsReceivable(): void {
+    $contributionId = $this->createPendingContribution(10.00);
+
+    $this->service->complete($contributionId, 'ch_test_online', NULL, FALSE);
+
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame(0, $this->countPaymentsFromAccountsReceivable($contributionId));
+  }
+
+  /**
+   * Tests a receipt is sent when the payment completes a pay later contribution.
+   */
+  public function testSendsReceiptForPayLaterContribution(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+
+    $this->service->complete($contributionId, 'ch_test_pay_later_receipt', NULL, TRUE);
+
+    $this->assertReceiptSent();
+  }
+
+  /**
+   * Tests a payment that fails half way leaves nothing behind, so it can be recorded again.
+   */
+  public function testFailedPaymentLeavesNothingBehind(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+    $fail = function (): void {
+      throw new \TypeError('Something broke while the order was completed');
+    };
+    \Civi::dispatcher()->addListener('civi.order.complete', $fail);
+
+    try {
+      $this->service->complete($contributionId, 'ch_test_retry', NULL, FALSE);
+      $this->fail('Expected the payment to fail');
+    }
+    catch (ContributionCompletionException $e) {
+      $this->assertStringContainsString('Something broke', $e->getMessage());
+    }
+    finally {
+      \Civi::dispatcher()->removeListener('civi.order.complete', $fail);
+    }
+
+    $this->assertSame('Pending', $this->getStatusName($contributionId));
+    $this->assertSame([], $this->getPaymentAmounts($contributionId));
+
+    $this->service->complete($contributionId, 'ch_test_retry', NULL, FALSE);
+
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame([10.00], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
    * Tests service is accessible via container.
    */
   public function testServiceAccessibleViaContainer(): void {
@@ -466,6 +618,101 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
       ->setValues($params)
       ->execute()
       ->first());
+  }
+
+  /**
+   * Helper: Create a contribution that is already owed.
+   */
+  private function createPayLaterContribution(float $amount, ?string $paymentMethod = NULL): int {
+    $params = [
+      'contact_id' => $this->contactId,
+      'financial_type_id:name' => 'Donation',
+      'total_amount' => $amount,
+      'currency' => 'GBP',
+      'contribution_status_id:name' => 'Pending',
+      'is_pay_later' => TRUE,
+    ];
+
+    if ($paymentMethod !== NULL) {
+      $params['payment_instrument_id:name'] = $paymentMethod;
+    }
+
+    return $this->idOf(Contribution::create(FALSE)
+      ->setValues($params)
+      ->execute()
+      ->first());
+  }
+
+  /**
+   * Helper: Record a payment the way staff do.
+   */
+  private function recordManualPayment(int $contributionId, float $amount): void {
+    civicrm_api3('Payment', 'create', [
+      'contribution_id' => $contributionId,
+      'total_amount' => $amount,
+      'is_send_contribution_notification' => 0,
+    ]);
+  }
+
+  /**
+   * Helper: Get the status name of a contribution.
+   */
+  private function getStatusName(int $contributionId): string {
+    $contribution = Contribution::get(FALSE)
+      ->addSelect('contribution_status_id:name')
+      ->addWhere('id', '=', $contributionId)
+      ->execute()
+      ->first() ?? [];
+    $status = $contribution['contribution_status_id:name'] ?? NULL;
+
+    return is_string($status) ? $status : '';
+  }
+
+  /**
+   * Helper: Get the amounts of the payments on a contribution, in the order they were recorded.
+   *
+   * @return array<int, float>
+   */
+  private function getPaymentAmounts(int $contributionId): array {
+    $payments = EntityFinancialTrxn::get(FALSE)
+      ->addSelect('amount')
+      ->addWhere('entity_table', '=', 'civicrm_contribution')
+      ->addWhere('entity_id', '=', $contributionId)
+      ->addWhere('financial_trxn_id.is_payment', '=', TRUE)
+      ->addOrderBy('financial_trxn_id', 'ASC')
+      ->execute();
+
+    $amounts = [];
+    foreach ($payments as $payment) {
+      $amount = is_array($payment) ? ($payment['amount'] ?? NULL) : NULL;
+      $amounts[] = is_numeric($amount) ? (float) $amount : 0.0;
+    }
+
+    return $amounts;
+  }
+
+  /**
+   * Helper: Get the payment method saved on a contribution or a payment processor.
+   */
+  private function getPaymentInstrumentId(string $table, int $id): int {
+    $instrumentId = \CRM_Core_DAO::singleValueQuery("SELECT payment_instrument_id FROM {$table} WHERE id = %1", [
+      1 => [$id, 'Integer'],
+    ]);
+
+    return is_numeric($instrumentId) ? (int) $instrumentId : 0;
+  }
+
+  /**
+   * Helper: Count the payments that were taken out of an Accounts Receivable account.
+   */
+  private function countPaymentsFromAccountsReceivable(int $contributionId): int {
+    return EntityFinancialTrxn::get(FALSE)
+      ->addWhere('entity_table', '=', 'civicrm_contribution')
+      ->addWhere('entity_id', '=', $contributionId)
+      ->addWhere('financial_trxn_id.is_payment', '=', TRUE)
+      ->addWhere('financial_trxn_id.from_financial_account_id', 'IS NOT NULL')
+      ->execute()
+      ->count();
   }
 
   /**
