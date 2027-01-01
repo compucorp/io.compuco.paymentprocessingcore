@@ -74,7 +74,7 @@ class ContributionCompletionService {
 
     $isRecordedNow = TRUE;
     $amount ??= $this->getOutstandingAmount($contributionId);
-    if ($this->isAlreadyOwed($contribution) && $amount > 0) {
+    if ($this->isAlreadyOwed($contribution) && ($amount > 0 || !$this->isFree($contribution))) {
       $isRecordedNow = $this->recordPayment($contribution, $transactionId, $amount, $feeAmount, $sendReceipt, $paymentProcessorId);
     }
     else {
@@ -243,6 +243,19 @@ class ContributionCompletionService {
   }
 
   /**
+   * Check if there is nothing to pay on a contribution, for example a free membership.
+   *
+   * @param array $contribution Contribution data
+   *
+   * @phpstan-param array<string, mixed> $contribution
+   *
+   * @return bool TRUE if the total is zero
+   */
+  private function isFree(array $contribution): bool {
+    return !is_numeric($contribution['total_amount']) || (float) $contribution['total_amount'] <= 0;
+  }
+
+  /**
    * Get what is still owed on a contribution.
    *
    * @param int $contributionId Contribution ID
@@ -381,6 +394,10 @@ class ContributionCompletionService {
       if ($this->lockAndCheckIfPaid($contributionId, $transactionId)) {
         $transaction->commit();
         return FALSE;
+      }
+
+      if ($amount <= 0) {
+        throw new \RuntimeException('nothing is owed on it, so the amount to record is not known');
       }
 
       civicrm_api3('Payment', 'create', $params);

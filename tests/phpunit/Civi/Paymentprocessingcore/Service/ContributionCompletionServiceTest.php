@@ -480,6 +480,37 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests an invoice with nothing left to pay does not get its whole total recorded again.
+   */
+  public function testRecordsNothingWhenNothingIsOwed(): void {
+    $contributionId = $this->createPayLaterContribution(10.00);
+    $this->recordManualPayment($contributionId, 10.00);
+    // The payment is saved, but the status is not Completed yet.
+    $this->setStatus($contributionId, 'Partially paid');
+
+    try {
+      $this->service->complete($contributionId, 'ch_test_nothing_owed', NULL, FALSE);
+      $this->fail('Expected an error, because nothing is owed');
+    }
+    catch (ContributionCompletionException $e) {
+      $this->assertStringContainsString('nothing is owed', $e->getMessage());
+    }
+
+    $this->assertSame([10.00], $this->getPaymentAmounts($contributionId));
+  }
+
+  /**
+   * Tests a free pay later contribution is still completed.
+   */
+  public function testCompletesFreePayLaterContribution(): void {
+    $contributionId = $this->createPayLaterContribution(0.00);
+
+    $this->service->complete($contributionId, 'ch_test_free', NULL, FALSE);
+
+    $this->assertContributionCompleted($contributionId);
+  }
+
+  /**
    * Tests a pay later contribution gets one payment when its method is not the processor's one.
    *
    * Contribution.completetransaction records the payment, its reversal and the payment again.
@@ -651,6 +682,17 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
       'contribution_id' => $contributionId,
       'total_amount' => $amount,
       'is_send_contribution_notification' => 0,
+    ]);
+  }
+
+  /**
+   * Helper: Set the status of a contribution without touching its payments.
+   */
+  private function setStatus(int $contributionId, string $status): void {
+    $statusId = \CRM_Core_PseudoConstant::getKey('CRM_Contribute_BAO_Contribution', 'contribution_status_id', $status);
+    \CRM_Core_DAO::executeQuery('UPDATE civicrm_contribution SET contribution_status_id = %1 WHERE id = %2', [
+      1 => [$statusId, 'Integer'],
+      2 => [$contributionId, 'Integer'],
     ]);
   }
 
