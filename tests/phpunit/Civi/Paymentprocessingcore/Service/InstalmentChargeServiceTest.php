@@ -30,6 +30,13 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   private array $capturedEvents = [];
 
   /**
+   * Stands in for the payment processor extension that charges the batch.
+   *
+   * @var \Closure|null
+   */
+  private ?\Closure $processor = NULL;
+
+  /**
    * Set up test fixtures.
    */
   public function setUp(): void {
@@ -64,6 +71,9 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
    */
   public function captureEvent(ChargeInstalmentBatchEvent $event): void {
     $this->capturedEvents[] = $event;
+    if ($this->processor !== NULL) {
+      ($this->processor)($event);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -81,7 +91,7 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
 
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
-    $this->assertEquals(1, $result['charged']);
+    $this->assertEquals(1, $result['unconfirmed']);
     $this->assertCount(1, $this->capturedEvents);
   }
 
@@ -97,7 +107,7 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
 
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
-    $this->assertEquals(1, $result['charged']);
+    $this->assertEquals(1, $result['unconfirmed']);
   }
 
   /**
@@ -293,6 +303,52 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests that failed attempts do not take up the places of instalments that are due.
+   */
+  public function testFailedAttemptsDoNotBlockTheBatch(): void {
+    foreach (['-3 days', '-2 days'] as $due) {
+      $fixtures = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime($due))]);
+      PaymentAttemptBAO::create([
+        'contribution_id' => $fixtures['contribution_id'],
+        'contact_id' => $fixtures['contact_id'],
+        'processor_type' => 'dummy',
+        'status' => 'failed',
+      ]);
+    }
+    $due = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 2, 3);
+
+    $this->assertSame([$due['contribution_id']], $this->getSentContributionIds());
+  }
+
+  /**
+   * Tests that a contact who died, or is in the trash, is not charged.
+   *
+   * @dataProvider contactsNotToCharge
+   */
+  public function testSkipsDeceasedAndTrashedContacts(string $field): void {
+    $fixtures = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+    \Civi\Api4\Contact::update(FALSE)
+      ->addWhere('id', '=', $fixtures['contact_id'])
+      ->addValue($field, TRUE)
+      ->execute();
+
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertCount(0, $this->capturedEvents);
+  }
+
+  /**
+   * Provides the contact fields that stop a charge.
+   *
+   * @return array<string, array<string>>
+   */
+  public function contactsNotToCharge(): array {
+    return ['deceased' => ['is_deceased'], 'in the trash' => ['is_deleted']];
+  }
+
+  /**
    * Tests that processor type filter works correctly.
    */
   public function testFiltersByProcessorType(): void {
@@ -327,7 +383,7 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
     // Should be included and attempt transitioned to processing.
-    $this->assertEquals(1, $result['charged']);
+    $this->assertEquals(1, $result['unconfirmed']);
   }
 
   // -------------------------------------------------------------------------
@@ -407,9 +463,9 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   // -------------------------------------------------------------------------
 
   /**
-   * Tests that batch event is dispatched with all items.
+   * Tests that every contribution is sent to the processor in its own event.
    */
-  public function testDispatchesBatchEventWithAllItems(): void {
+  public function testDispatchesAnEventForEachContribution(): void {
     // Create multiple contributions.
     $this->createTestFixtures([
       'contribution_status' => 'Pending',
@@ -422,8 +478,9 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
 
     $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
-    $this->assertCount(1, $this->capturedEvents);
-    $this->assertCount(2, $this->capturedEvents[0]->getItems());
+    $this->assertCount(2, $this->capturedEvents);
+    $this->assertCount(1, $this->capturedEvents[0]->getItems());
+    $this->assertCount(1, $this->capturedEvents[1]->getItems());
   }
 
   /**
@@ -498,9 +555,10 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
     // Only process 2.
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 2, 3);
 
-    $this->assertEquals(2, $result['charged']);
-    $this->assertCount(1, $this->capturedEvents);
-    $this->assertCount(2, $this->capturedEvents[0]->getItems());
+    $this->assertEquals(2, $result['unconfirmed']);
+    $this->assertCount(2, $this->capturedEvents);
+    $this->assertCount(1, $this->capturedEvents[0]->getItems());
+    $this->assertCount(1, $this->capturedEvents[1]->getItems());
   }
 
   /**
@@ -531,12 +589,115 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
 
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
-    $this->assertEquals(2, $result['charged']);
+    $this->assertEquals(2, $result['unconfirmed']);
     $this->assertArrayHasKey('skipped', $result);
     $this->assertArrayHasKey('errored', $result);
     $this->assertArrayHasKey('message', $result);
     $this->assertArrayHasKey('processors_processed', $result);
     $this->assertContains(self::PROCESSOR_TYPE, $result['processors_processed']);
+  }
+
+  /**
+   * Tests that the summary counts what the processor did, not what was sent to it.
+   */
+  public function testSummaryCountsTheResults(): void {
+    foreach (['completed', 'failed', 'cancelled', 'processing'] as $status) {
+      $fixtures = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+      $results[$fixtures['contribution_id']] = $status;
+    }
+    $this->processor = function (ChargeInstalmentBatchEvent $event) use ($results): void {
+      foreach ($event->getItems() as $contributionId => $item) {
+        PaymentAttemptBAO::updateStatus($item->paymentAttemptId, $results[$contributionId]);
+      }
+    };
+
+    $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertSame(1, $result['charged']);
+    $this->assertSame(2, $result['failed']);
+    $this->assertSame(1, $result['unconfirmed']);
+    $this->assertSame(0, $result['errored']);
+    $this->assertSame('Processed 1 processor type(s): 1 charged, 1 not confirmed yet, 2 failed, 0 skipped, 0 errors.', $result['message']);
+  }
+
+  /**
+   * Tests that a PHP error on one instalment does not stop the others.
+   */
+  public function testErrorOnOneInstalmentDoesNotStopTheOthers(): void {
+    $first = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-2 days'))]);
+    $second = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+    $this->processor = function (ChargeInstalmentBatchEvent $event) use ($first): void {
+      foreach ($event->getItems() as $contributionId => $item) {
+        if ($contributionId === $first['contribution_id']) {
+          throw new \TypeError('Broken hook');
+        }
+        PaymentAttemptBAO::updateStatus($item->paymentAttemptId, 'completed');
+      }
+    };
+
+    $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertSame(1, $result['errored']);
+    $this->assertSame(1, $result['charged']);
+    $this->assertSame(0, $result['unconfirmed']);
+    // It may have been charged, so it waits for the webhook or the reconciliation job.
+    $this->assertSame('processing', $this->getAttemptStatus((int) $first['contribution_id']));
+    $this->assertSame('completed', $this->getAttemptStatus((int) $second['contribution_id']));
+  }
+
+  /**
+   * Tests that an instalment that another run claims in the meantime is not charged twice.
+   */
+  public function testSkipsAnInstalmentThatAnotherRunClaimed(): void {
+    $first = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-2 days'))]);
+    $second = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+    $this->processor = function () use ($second): void {
+      PaymentAttemptBAO::create([
+        'contribution_id' => $second['contribution_id'],
+        'contact_id' => $second['contact_id'],
+        'processor_type' => 'dummy',
+        'status' => 'processing',
+      ]);
+    };
+
+    $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertSame([$first['contribution_id']], $this->getSentContributionIds());
+    $this->assertSame(1, $result['skipped']);
+  }
+
+  /**
+   * Tests that nothing is charged while a transaction is left open, and that the next run goes on.
+   */
+  public function testStopsWhenATransactionIsLeftOpen(): void {
+    $first = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-2 days'))]);
+    $second = $this->createTestFixtures(['receive_date' => date('Y-m-d', (int) strtotime('-1 day'))]);
+    $leftOpen = NULL;
+    $this->processor = function () use (&$leftOpen): void {
+      $leftOpen = new \CRM_Core_Transaction(TRUE);
+      throw new \TypeError('Broken hook');
+    };
+
+    try {
+      $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+      $this->fail('The job went on inside an open transaction');
+    }
+    catch (\TypeError $e) {
+      $this->assertSame('Broken hook', $e->getMessage());
+    }
+    finally {
+      if ($leftOpen !== NULL) {
+        $leftOpen->rollback()->commit();
+      }
+    }
+    $this->assertSame('processing', $this->getAttemptStatus((int) $first['contribution_id']));
+    $this->assertNull($this->getAttemptStatus((int) $second['contribution_id']));
+
+    $this->processor = NULL;
+    $this->capturedEvents = [];
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertSame([$second['contribution_id']], $this->getSentContributionIds());
   }
 
   // -------------------------------------------------------------------------
@@ -555,7 +716,7 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
     // Pass array with Dummy processor type.
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
 
-    $this->assertEquals(1, $result['charged']);
+    $this->assertEquals(1, $result['unconfirmed']);
     $this->assertContains(self::PROCESSOR_TYPE, $result['processors_processed']);
   }
 
@@ -575,7 +736,7 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
     $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 2, 3);
 
     // Should process 2 (batch size), not all 3.
-    $this->assertEquals(2, $result['charged']);
+    $this->assertEquals(2, $result['unconfirmed']);
   }
 
   // -------------------------------------------------------------------------
@@ -610,6 +771,24 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   // -------------------------------------------------------------------------
   // Helper methods
   // -------------------------------------------------------------------------
+
+  /**
+   * Get the contributions that were sent to the processor.
+   *
+   * @return array<int>
+   */
+  private function getSentContributionIds(): array {
+    return array_merge(...array_map(fn(ChargeInstalmentBatchEvent $event): array => array_keys($event->getItems()), $this->capturedEvents));
+  }
+
+  /**
+   * Get the status of a contribution's PaymentAttempt, or NULL if it has none.
+   */
+  private function getAttemptStatus(int $contributionId): ?string {
+    $attempt = PaymentAttemptBAO::findByContributionId($contributionId);
+
+    return is_array($attempt) && is_string($attempt['status']) ? $attempt['status'] : NULL;
+  }
 
   /**
    * Create test fixtures.

@@ -5,10 +5,9 @@ namespace Civi\Paymentprocessingcore\Event;
 use Civi\Core\Event\GenericHookEvent;
 
 /**
- * Batch event for charging multiple instalments.
+ * Event for charging instalments.
  *
- * Dispatched once per processor type with all contributions to charge.
- * Allows processor extensions to optimize API calls (batching, rate limiting).
+ * Dispatched for each contribution to charge, so a problem with one does not affect the others.
  *
  * Payment processor extensions (Stripe, GoCardless, etc.) subscribe to this
  * event and process the items according to their specific API requirements.

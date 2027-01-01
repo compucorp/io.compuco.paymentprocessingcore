@@ -2,6 +2,7 @@
 
 namespace Civi\Paymentprocessingcore\Service;
 
+use Civi\Core\Transaction\Manager;
 use Civi\Paymentprocessingcore\DTO\ChargeInstalmentItem;
 use Civi\Paymentprocessingcore\Event\ChargeInstalmentBatchEvent;
 use Civi\Paymentprocessingcore\Helper\DebugLoggerTrait;
@@ -25,7 +26,7 @@ class InstalmentChargeService {
    * Charge due instalments for specified processor types.
    *
    * Processes each processor type sequentially to avoid OOM issues.
-   * Each processor type gets its own batch (up to batchSize).
+   * Each processor type charges up to batchSize contributions.
    *
    * @param array<string> $processorTypes
    *   Payment processor type names (e.g., ["Stripe", "GoCardless"]).
@@ -35,7 +36,7 @@ class InstalmentChargeService {
    * @param int $maxRetryCount
    *   Maximum failure count before skipping recurring contribution.
    *
-   * @return array{charged: int, skipped: int, errored: int, processors_processed: array<string>, message: string}
+   * @return array{charged: int, unconfirmed: int, failed: int, skipped: int, errored: int, processors_processed: array<string>, message: string}
    *   Summary of processing results.
    */
   public function chargeInstalments(array $processorTypes, int $batchSize, int $maxRetryCount): array {
@@ -48,6 +49,8 @@ class InstalmentChargeService {
 
     $totalSummary = [
       'charged' => 0,
+      'unconfirmed' => 0,
+      'failed' => 0,
       'skipped' => 0,
       'errored' => 0,
       'processors_processed' => [],
@@ -59,6 +62,8 @@ class InstalmentChargeService {
 
       // Aggregate results.
       $totalSummary['charged'] += $result['charged'];
+      $totalSummary['unconfirmed'] += $result['unconfirmed'];
+      $totalSummary['failed'] += $result['failed'];
       $totalSummary['skipped'] += $result['skipped'];
       $totalSummary['errored'] += $result['errored'];
       $totalSummary['processors_processed'][] = $processorType;
@@ -72,9 +77,11 @@ class InstalmentChargeService {
     }
 
     $totalSummary['message'] = sprintf(
-      'Processed %d processor type(s): %d charged, %d skipped, %d errors.',
+      'Processed %d processor type(s): %d charged, %d not confirmed yet, %d failed, %d skipped, %d errors.',
       count($totalSummary['processors_processed']),
       $totalSummary['charged'],
+      $totalSummary['unconfirmed'],
+      $totalSummary['failed'],
       $totalSummary['skipped'],
       $totalSummary['errored']
     );
@@ -94,12 +101,14 @@ class InstalmentChargeService {
    * @param int $maxRetryCount
    *   Maximum failure count before skipping recurring contribution.
    *
-   * @return array{charged: int, skipped: int, errored: int}
+   * @return array{charged: int, unconfirmed: int, failed: int, skipped: int, errored: int}
    *   Summary of processing results for this processor.
    */
   private function chargeInstalmentsByProcessor(string $processorType, int $batchSize, int $maxRetryCount): array {
     $summary = [
       'charged' => 0,
+      'unconfirmed' => 0,
+      'failed' => 0,
       'skipped' => 0,
       'errored' => 0,
     ];
@@ -116,87 +125,108 @@ class InstalmentChargeService {
       return $summary;
     }
 
-    // Step 2: Batch fetch existing PaymentAttempts.
-    $contributionIds = array_map(
-      static fn($id): int => is_int($id) ? $id : (is_string($id) ? intval($id) : 0),
-      array_column($contributions, 'id')
-    );
-    $existingAttempts = $this->batchFetchPaymentAttempts($contributionIds);
-
-    // Step 3: Prepare batch and create/update PaymentAttempts.
-    $items = [];
+    // Step 2: Charge the contributions one by one, so an error, a timeout or a crash only affects the
+    // current one. The ones that were not reached have no claimed attempt, and are charged by the next run.
+    $attemptIds = [];
     foreach ($contributions as $contrib) {
+      $openTransaction = Manager::singleton()->getFrame();
       try {
-        // Extract typed values from contribution record.
-        $contribId = is_int($contrib['id']) ? $contrib['id'] : 0;
-        $totalAmount = is_float($contrib['total_amount']) ? $contrib['total_amount'] : 0.0;
-        $paidAmount = is_float($contrib['paid_amount']) ? $contrib['paid_amount'] : 0.0;
-        $recurId = is_int($contrib['contribution_recur_id']) ? $contrib['contribution_recur_id'] : 0;
-        $contactId = is_int($contrib['contact_id']) ? $contrib['contact_id'] : 0;
-        $currency = is_string($contrib['currency']) ? $contrib['currency'] : '';
-        $tokenId = is_int($contrib['payment_token_id']) ? $contrib['payment_token_id'] : 0;
-        $processorId = is_int($contrib['payment_processor_id']) ? $contrib['payment_processor_id'] : 0;
-
-        // Check existing attempt (in-memory lookup).
-        $existing = $existingAttempts[$contribId] ?? NULL;
-
-        // Get or create PaymentAttempt.
-        $paymentAttemptId = $this->getOrCreatePaymentAttempt($contrib, $existing, $processorType);
-        if ($paymentAttemptId === NULL) {
+        $item = $this->claimContribution($contrib, $processorType);
+        if ($item === NULL) {
           $summary['skipped']++;
           continue;
         }
 
-        // Atomic transition pending -> processing.
-        if (!PaymentAttemptBAO::updateStatusAtomic($paymentAttemptId, 'pending', 'processing')) {
-          // Another worker claimed it.
-          $this->logDebug('InstalmentChargeService: Atomic transition failed', [
-            'contributionId' => $contribId,
-            'paymentAttemptId' => $paymentAttemptId,
-          ]);
-          $summary['skipped']++;
-          continue;
-        }
-
-        // Calculate outstanding amount.
-        $outstandingAmount = $totalAmount - $paidAmount;
-
-        // Add to batch.
-        $items[$contribId] = new ChargeInstalmentItem(
-          contributionId: $contribId,
-          paymentAttemptId: $paymentAttemptId,
-          recurringContributionId: $recurId,
-          contactId: $contactId,
-          amount: $outstandingAmount,
-          currency: $currency,
-          paymentTokenId: $tokenId,
-          paymentProcessorId: $processorId,
-        );
-
-        $summary['charged']++;
+        $event = new ChargeInstalmentBatchEvent($processorType, [$item->contributionId => $item], $maxRetryCount);
+        \Civi::dispatcher()->dispatch(ChargeInstalmentBatchEvent::NAME, $event);
+        $attemptIds[] = $item->paymentAttemptId;
       }
       catch (\Throwable $e) {
-        $this->logDebug('InstalmentChargeService: Error processing contribution', [
-          'contributionId' => $contrib['id'] ?? 0,
+        \Civi::log()->error('InstalmentChargeService: Error charging contribution', [
+          'contributionId' => $contrib['id'],
           'error' => $e->getMessage(),
         ]);
         $summary['errored']++;
+        if (Manager::singleton()->getFrame() !== $openTransaction) {
+          // CiviCRM did not close its transaction, so records of further charges could be lost.
+          throw $e;
+        }
       }
     }
 
-    // Step 4: Dispatch batch event for this processor type.
-    if (!empty($items)) {
-      $event = new ChargeInstalmentBatchEvent($processorType, $items, $maxRetryCount);
-      \Civi::dispatcher()->dispatch(ChargeInstalmentBatchEvent::NAME, $event);
+    return array_merge($summary, $this->countResults($attemptIds));
+  }
 
-      $this->logDebug('InstalmentChargeService: Dispatched batch event', [
-        'processorType' => $processorType,
-        'itemCount' => count($items),
-        'maxRetryCount' => $maxRetryCount,
-      ]);
+  /**
+   * Claim a contribution, so no other run charges it.
+   *
+   * @param array<string, mixed> $contrib
+   *   Contribution record.
+   * @param string $processorType
+   *   Payment processor type name.
+   *
+   * @return \Civi\Paymentprocessingcore\DTO\ChargeInstalmentItem|null
+   *   The item to charge, or NULL if the contribution can't be claimed.
+   */
+  private function claimContribution(array $contrib, string $processorType): ?ChargeInstalmentItem {
+    // Extract typed values from contribution record.
+    $contribId = is_int($contrib['id']) ? $contrib['id'] : 0;
+    $totalAmount = is_float($contrib['total_amount']) ? $contrib['total_amount'] : 0.0;
+    $paidAmount = is_float($contrib['paid_amount']) ? $contrib['paid_amount'] : 0.0;
+
+    // Looked up here and not for the whole batch, as another run may have claimed it since this one started.
+    $existingAttempt = PaymentAttemptBAO::findByContributionId($contribId);
+    $paymentAttemptId = $this->getOrCreatePaymentAttempt($contrib, $existingAttempt, $processorType);
+    if ($paymentAttemptId === NULL) {
+      return NULL;
     }
 
-    return $summary;
+    // Atomic transition pending -> processing.
+    if (!PaymentAttemptBAO::updateStatusAtomic($paymentAttemptId, 'pending', 'processing')) {
+      // Another worker claimed it.
+      $this->logDebug('InstalmentChargeService: Atomic transition failed', [
+        'contributionId' => $contribId,
+        'paymentAttemptId' => $paymentAttemptId,
+      ]);
+      return NULL;
+    }
+
+    return new ChargeInstalmentItem(
+      contributionId: $contribId,
+      paymentAttemptId: $paymentAttemptId,
+      recurringContributionId: is_int($contrib['contribution_recur_id']) ? $contrib['contribution_recur_id'] : 0,
+      contactId: is_int($contrib['contact_id']) ? $contrib['contact_id'] : 0,
+      amount: $totalAmount - $paidAmount,
+      currency: is_string($contrib['currency']) ? $contrib['currency'] : '',
+      paymentTokenId: is_int($contrib['payment_token_id']) ? $contrib['payment_token_id'] : 0,
+      paymentProcessorId: is_int($contrib['payment_processor_id']) ? $contrib['payment_processor_id'] : 0,
+    );
+  }
+
+  /**
+   * Count the payments by what happened to each of them.
+   *
+   * @param array<int> $attemptIds
+   *   The PaymentAttempts that were sent to the processor.
+   *
+   * @return array{charged: int, unconfirmed: int, failed: int}
+   *   Unconfirmed payments are the ones the processor has not answered for yet.
+   */
+  private function countResults(array $attemptIds): array {
+    $counts = [];
+    if ($attemptIds !== []) {
+      $counts = array_count_values(\Civi\Api4\PaymentAttempt::get(FALSE)
+        ->addSelect('status')
+        ->addWhere('id', 'IN', $attemptIds)
+        ->execute()
+        ->column('status'));
+    }
+
+    return [
+      'charged' => $counts['completed'] ?? 0,
+      'unconfirmed' => $counts['processing'] ?? 0,
+      'failed' => ($counts['failed'] ?? 0) + ($counts['cancelled'] ?? 0),
+    ];
   }
 
   /**
@@ -209,7 +239,8 @@ class InstalmentChargeService {
    * - contribution_recur_id IS NOT NULL
    * - Parent recurring: status != Cancelled, payment_token_id IS NOT NULL
    * - contribution_recur.failure_count <= max_retry_count
-   * - No PaymentAttempt with status IN ('processing', 'completed', 'cancelled')
+   * - Contact is not deceased and not in the trash
+   * - No PaymentAttempt with status IN ('processing', 'completed', 'failed', 'cancelled')
    * - Filter by payment_processor_type.name = processorType
    *
    * @param string $processorType
@@ -267,6 +298,8 @@ class InstalmentChargeService {
       ->addWhere('receive_date', '<=', 'now')
       ->addWhere('cr.contribution_status_id:name', '!=', 'Cancelled')
       ->addWhere('cr.payment_token_id', 'IS NOT NULL')
+      ->addWhere('contact_id.is_deceased', '=', FALSE)
+      ->addWhere('contact_id.is_deleted', '=', FALSE)
       // Handle NULL failure_count (treat as 0) - OR condition for NULL-safe comparison.
       ->addClause('OR', ['cr.failure_count', '<=', $maxRetryCount], ['cr.failure_count', 'IS NULL'])
       ->addWhere('ppt.name', '=', $processorType)
@@ -318,7 +351,8 @@ class InstalmentChargeService {
   /**
    * Get contribution IDs that have blocking PaymentAttempts.
    *
-   * A blocking attempt is one with status: processing, completed, or cancelled.
+   * A blocking attempt is one that is not pending. Failed ones are not charged again, so they must
+   * not take up places in the batch either.
    *
    * @return array<int>
    *   Array of contribution IDs.
@@ -326,7 +360,7 @@ class InstalmentChargeService {
   private function getContributionIdsWithBlockingAttempts(): array {
     $attempts = \Civi\Api4\PaymentAttempt::get(FALSE)
       ->addSelect('contribution_id')
-      ->addWhere('status', 'IN', ['processing', 'completed', 'cancelled'])
+      ->addWhere('status', 'IN', ['processing', 'completed', 'failed', 'cancelled'])
       ->execute();
 
     $ids = [];
@@ -340,37 +374,6 @@ class InstalmentChargeService {
     }
 
     return $ids;
-  }
-
-  /**
-   * Batch fetch existing PaymentAttempts for contributions.
-   *
-   * @param array<int> $contributionIds
-   *   Array of contribution IDs.
-   *
-   * @return array<int, array<string, mixed>>
-   *   PaymentAttempts indexed by contribution_id.
-   */
-  private function batchFetchPaymentAttempts(array $contributionIds): array {
-    if (empty($contributionIds)) {
-      return [];
-    }
-
-    $attempts = \Civi\Api4\PaymentAttempt::get(FALSE)
-      ->addWhere('contribution_id', 'IN', $contributionIds)
-      ->execute();
-
-    $indexed = [];
-    foreach ($attempts as $attempt) {
-      if (!is_array($attempt)) {
-        continue;
-      }
-      if (isset($attempt['contribution_id'])) {
-        $indexed[intval($attempt['contribution_id'])] = $attempt;
-      }
-    }
-
-    return $indexed;
   }
 
   /**

@@ -63,7 +63,7 @@ $attempt = PaymentAttempt::create(FALSE)
 
 ### ContributionCompletionService
 
-Complete pending contributions with idempotency:
+Record a processor payment and complete the contribution, with idempotency:
 
 ```php
 $service = \Civi::service('paymentprocessingcore.contribution_completion');
@@ -72,13 +72,17 @@ $result = $service->complete(
   $contributionId,      // CiviCRM contribution ID
   $transactionId,       // Payment processor transaction ID
   $feeAmount,           // Optional: Fee amount
-  $sendReceipt          // Optional: TRUE/FALSE/NULL (auto-detect)
+  $sendReceipt,         // Optional: TRUE/FALSE/NULL (auto-detect)
+  $paymentProcessorId,  // Optional: Payment processor ID (auto-detect)
+  $amount               // Optional: Amount taken (default: what is still owed)
 );
 
 if ($result['success']) {
-  // Contribution completed
+  // Payment recorded
 }
 ```
+
+A pay later or Partially paid contribution gets a payment for `$amount`, and stays Partially paid if that does not cover what is owed. Any other Pending contribution is completed for its total.
 
 **Features:** Idempotent, handles accounting entries, auto-detects receipt settings, records fees.
 
