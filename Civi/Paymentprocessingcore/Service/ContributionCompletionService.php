@@ -100,7 +100,7 @@ class ContributionCompletionService {
   private function getContribution(int $contributionId): array {
     try {
       $contribution = Contribution::get(FALSE)
-        ->addSelect('id', 'contribution_status_id:name', 'is_pay_later', 'total_amount', 'currency', 'contribution_page_id', 'trxn_id', 'contribution_recur_id', 'contribution_recur_id.payment_processor_id', 'contribution_recur_id.is_email_receipt')
+        ->addSelect('id', 'contribution_status_id:name', 'is_pay_later', 'total_amount', 'currency', 'financial_type_id', 'contribution_page_id', 'trxn_id', 'contribution_recur_id', 'contribution_recur_id.payment_processor_id', 'contribution_recur_id.is_email_receipt')
         ->addWhere('id', '=', $contributionId)
         ->execute()
         ->first();
@@ -400,6 +400,10 @@ class ContributionCompletionService {
         throw new \RuntimeException('nothing is owed on it, so the amount to record is not known');
       }
 
+      if ($feeAmount !== NULL) {
+        $this->removeFeeRecordedBeforePayment($contribution);
+      }
+
       civicrm_api3('Payment', 'create', $params);
       $transaction->commit();
     }
@@ -444,6 +448,49 @@ class ContributionCompletionService {
     $status = \CRM_Core_PseudoConstant::getName('CRM_Contribute_BAO_Contribution', 'contribution_status_id', (int) $statusId);
 
     return $status === 'Completed' || $this->isPaymentRecorded($contributionId, $transactionId);
+  }
+
+  /**
+   * Take a fee that belongs to no payment out of the accounts.
+   *
+   * An unpaid instalment can have a fee: Membership Extras copies the fee of the first instalment to
+   * the later ones, and CiviCRM records it when it creates them. Payment.create adds the fee of the
+   * payment without looking at that one, so the instalment would have two.
+   *
+   * @param array $contribution Contribution data
+   *
+   * @phpstan-param array<string, mixed> $contribution
+   *
+   * @return void
+   */
+  private function removeFeeRecordedBeforePayment(array $contribution): void {
+    $contributionId = is_numeric($contribution['id']) ? (int) $contribution['id'] : 0;
+    $feeWithoutPayment = round((float) \CRM_Core_DAO::singleValueQuery(
+      "SELECT c.fee_amount - COALESCE(SUM(ft.fee_amount), 0)
+         FROM civicrm_contribution c
+         LEFT JOIN civicrm_entity_financial_trxn eft ON eft.entity_table = 'civicrm_contribution' AND eft.entity_id = c.id
+         LEFT JOIN civicrm_financial_trxn ft ON ft.id = eft.financial_trxn_id AND ft.is_payment = 1
+        WHERE c.id = %1
+        GROUP BY c.id",
+      [1 => [$contributionId, 'Integer']]
+    ), 2);
+
+    if ($feeWithoutPayment <= 0) {
+      return;
+    }
+
+    $financialTypeId = is_numeric($contribution['financial_type_id']) ? (int) $contribution['financial_type_id'] : 0;
+    \CRM_Core_BAO_FinancialTrxn::recordFees([
+      'contribution_id' => $contributionId,
+      'contribution_status_id' => \CRM_Core_PseudoConstant::getKey('CRM_Contribute_BAO_Contribution', 'contribution_status_id', 'Completed'),
+      'financial_type_id' => $financialTypeId,
+      'to_financial_account_id' => \CRM_Financial_BAO_FinancialAccount::getFinancialAccountForFinancialTypeByRelationship($financialTypeId, 'Accounts Receivable Account is'),
+      'fee_amount' => -$feeWithoutPayment,
+      'trxnParams' => [
+        'trxn_date' => date('YmdHis'),
+        'currency' => $contribution['currency'],
+      ],
+    ]);
   }
 
   /**

@@ -553,6 +553,47 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests a fee that was in the accounts before the payment is replaced by the fee of the payment.
+   *
+   * Membership Extras copies the fee of the first instalment to the ones that are not paid yet.
+   *
+   * @dataProvider provideFeesBeforeAndAfterPayment
+   */
+  public function testReplacesFeeRecordedBeforePayment(float $copiedFee, float $manualPayment, float $realFee): void {
+    $contributionId = $this->createPayLaterContribution(10.00, NULL, $copiedFee);
+    if ($manualPayment > 0) {
+      $this->recordManualPayment($contributionId, $manualPayment);
+    }
+    $this->assertSame($copiedFee, $this->getFeesInAccounts($contributionId));
+
+    $this->service->complete($contributionId, 'ch_test_copied_fee', $realFee, FALSE);
+
+    $contribution = Contribution::get(FALSE)
+      ->addSelect('fee_amount', 'net_amount')
+      ->addWhere('id', '=', $contributionId)
+      ->execute()
+      ->first() ?? [];
+
+    $this->assertContributionCompleted($contributionId);
+    $this->assertSame($realFee, $this->getFeesInAccounts($contributionId));
+    $this->assertEquals($realFee, $contribution['fee_amount']);
+    $this->assertEquals(10.00 - $realFee, $contribution['net_amount']);
+  }
+
+  /**
+   * Provides the fee copied to the contribution, what staff recorded, and the fee of the card payment.
+   *
+   * @return array<string, array{float, float, float}>
+   */
+  public function provideFeesBeforeAndAfterPayment(): array {
+    return [
+      'same fee' => [0.34, 0.00, 0.34],
+      'another fee' => [0.34, 0.00, 0.28],
+      'part paid by staff' => [0.34, 7.00, 0.24],
+    ];
+  }
+
+  /**
    * Tests an online contribution is not taken out of Accounts Receivable, where it never was.
    */
   public function testOnlineContributionDoesNotTouchAccountsReceivable(): void {
@@ -654,11 +695,12 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   /**
    * Helper: Create a contribution that is already owed.
    */
-  private function createPayLaterContribution(float $amount, ?string $paymentMethod = NULL): int {
+  private function createPayLaterContribution(float $amount, ?string $paymentMethod = NULL, float $feeAmount = 0.00): int {
     $params = [
       'contact_id' => $this->contactId,
       'financial_type_id:name' => 'Donation',
       'total_amount' => $amount,
+      'fee_amount' => $feeAmount,
       'currency' => 'GBP',
       'contribution_status_id:name' => 'Pending',
       'is_pay_later' => TRUE,
@@ -683,6 +725,22 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
       'total_amount' => $amount,
       'is_send_contribution_notification' => 0,
     ]);
+  }
+
+  /**
+   * Helper: Get the fees the accounts have for a contribution.
+   */
+  private function getFeesInAccounts(int $contributionId): float {
+    return round((float) \CRM_Core_DAO::singleValueQuery(
+      "SELECT SUM(ft.total_amount)
+         FROM civicrm_financial_trxn ft
+         JOIN civicrm_entity_financial_trxn eft ON eft.financial_trxn_id = ft.id
+         JOIN civicrm_financial_account fa ON fa.id = ft.to_financial_account_id
+        WHERE eft.entity_table = 'civicrm_contribution'
+          AND eft.entity_id = %1
+          AND fa.name = 'Banking Fees'",
+      [1 => [$contributionId, 'Integer']]
+    ), 2);
   }
 
   /**
