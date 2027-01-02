@@ -647,6 +647,36 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests that a payment starts the count of failures again, unless there were too many of them.
+   *
+   * @dataProvider provideFailureCounts
+   */
+  public function testPaymentResetsFailureCount(int $failureCount, int $expectedFailureCount): void {
+    $recurId = $this->createRecurringContribution(NULL);
+    ContributionRecur::update(FALSE)
+      ->addWhere('id', '=', $recurId)
+      ->addValue('failure_count', $failureCount)
+      ->execute();
+
+    $this->service->complete($this->createPendingContribution(100.00, NULL, $recurId), 'ch_test_reset', NULL, FALSE);
+
+    $recur = ContributionRecur::get(FALSE)->addSelect('failure_count')->addWhere('id', '=', $recurId)->execute()->single();
+    $this->assertSame($expectedFailureCount, $recur['failure_count']);
+  }
+
+  /**
+   * Provides the failure count before and after a payment.
+   *
+   * @return array<string, array{int, int}>
+   */
+  public function provideFailureCounts(): array {
+    return [
+      'some failures' => [3, 0],
+      'so many that it is not charged any more' => [4, 4],
+    ];
+  }
+
+  /**
    * Tests service is accessible via container.
    */
   public function testServiceAccessibleViaContainer(): void {

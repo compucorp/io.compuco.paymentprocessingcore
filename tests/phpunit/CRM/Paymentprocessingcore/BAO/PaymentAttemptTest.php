@@ -246,6 +246,32 @@ class CRM_Paymentprocessingcore_BAO_PaymentAttemptTest extends BaseHeadlessTest 
   }
 
   /**
+   * Tests that a failed attempt can be put back to processing once, and without the payment that failed.
+   */
+  public function testStartRetryOnlyOnce(): void {
+    $attempt = PaymentAttempt::create([
+      'contribution_id' => $this->contributionId,
+      'contact_id' => $this->contactId,
+      'processor_type' => 'stripe',
+      'processor_payment_id' => 'pi_failed',
+      'status' => 'failed',
+    ]);
+    $this->assertNotNull($attempt);
+    $failed = PaymentAttempt::findByContributionId($this->contributionId);
+    $this->assertIsArray($failed);
+    $this->assertIsString($failed['updated_date']);
+
+    $this->assertFalse(PaymentAttempt::startRetry((int) $attempt->id, '2020-01-01 00:00:00'), 'The attempt failed again in the meantime');
+    $this->assertTrue(PaymentAttempt::startRetry((int) $attempt->id, $failed['updated_date']));
+    $this->assertFalse(PaymentAttempt::startRetry((int) $attempt->id, $failed['updated_date']), 'Another run started the retry');
+
+    $started = PaymentAttempt::findByContributionId($this->contributionId);
+    $this->assertIsArray($started);
+    $this->assertSame('processing', $started['status']);
+    $this->assertEmpty($started['processor_payment_id'] ?? NULL);
+  }
+
+  /**
    * Tests updateStatusAtomic fails when status does not match.
    */
   public function testUpdateStatusAtomicFailsOnMismatch(): void {
