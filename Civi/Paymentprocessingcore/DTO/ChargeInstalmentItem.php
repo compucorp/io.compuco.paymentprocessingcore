@@ -30,6 +30,11 @@ class ChargeInstalmentItem {
    *   The payment token ID for the stored payment method.
    * @param int $paymentProcessorId
    *   The payment processor ID.
+   * @param int $retryNumber
+   *   0 for the first try, 1 for the first retry after it failed, and so on.
+   *   Processors that take an idempotency key must use another one for each retry.
+   * @param string|null $nextRetryDate
+   *   Day (Y-m-d) of the next retry if this try fails, or NULL if there is none.
    */
   public function __construct(
     public readonly int $contributionId,
@@ -40,6 +45,8 @@ class ChargeInstalmentItem {
     public readonly string $currency,
     public readonly int $paymentTokenId,
     public readonly int $paymentProcessorId,
+    public readonly int $retryNumber = 0,
+    public readonly ?string $nextRetryDate = NULL,
   ) {}
 
 }

@@ -6,6 +6,7 @@ use Civi\Core\Transaction\Manager;
 use Civi\Paymentprocessingcore\DTO\ChargeInstalmentItem;
 use Civi\Paymentprocessingcore\Event\ChargeInstalmentBatchEvent;
 use Civi\Paymentprocessingcore\Helper\DebugLoggerTrait;
+use Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule;
 use CRM_Paymentprocessingcore_BAO_PaymentAttempt as PaymentAttemptBAO;
 
 /**
@@ -23,6 +24,16 @@ class InstalmentChargeService {
   use DebugLoggerTrait;
 
   /**
+   * Failed instalments in a row after which a recurring contribution is not charged any more.
+   */
+  public const DEFAULT_MAX_RETRY_COUNT = 3;
+
+  /**
+   * Days to wait before each retry of a failed instalment.
+   */
+  public const DEFAULT_RETRY_DAYS = [3, 5, 7];
+
+  /**
    * Charge due instalments for specified processor types.
    *
    * Processes each processor type sequentially to avoid OOM issues.
@@ -35,16 +46,20 @@ class InstalmentChargeService {
    *   Maximum number of records to process PER processor type.
    * @param int $maxRetryCount
    *   Maximum failure count before skipping recurring contribution.
+   * @param array<int> $retryDays
+   *   Days to wait before each retry of a failed instalment. No days means no retries.
    *
    * @return array{charged: int, unconfirmed: int, failed: int, skipped: int, errored: int, processors_processed: array<string>, message: string}
    *   Summary of processing results.
    */
-  public function chargeInstalments(array $processorTypes, int $batchSize, int $maxRetryCount): array {
+  public function chargeInstalments(array $processorTypes, int $batchSize, int $maxRetryCount, array $retryDays = self::DEFAULT_RETRY_DAYS): array {
+    $retrySchedule = new InstalmentRetrySchedule($retryDays);
 
     $this->logDebug('InstalmentChargeService::chargeInstalments: Starting', [
       'processorTypes' => $processorTypes,
       'batchSize' => $batchSize,
       'maxRetryCount' => $maxRetryCount,
+      'retryDays' => $retryDays,
     ]);
 
     $totalSummary = [
@@ -58,7 +73,7 @@ class InstalmentChargeService {
 
     // Process each processor type sequentially to avoid OOM.
     foreach ($processorTypes as $processorType) {
-      $result = $this->chargeInstalmentsByProcessor($processorType, $batchSize, $maxRetryCount);
+      $result = $this->chargeInstalmentsByProcessor($processorType, $batchSize, $maxRetryCount, $retrySchedule);
 
       // Aggregate results.
       $totalSummary['charged'] += $result['charged'];
@@ -100,11 +115,13 @@ class InstalmentChargeService {
    *   Maximum number of records to process.
    * @param int $maxRetryCount
    *   Maximum failure count before skipping recurring contribution.
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule $retrySchedule
+   *   When failed instalments are tried again.
    *
    * @return array{charged: int, unconfirmed: int, failed: int, skipped: int, errored: int}
    *   Summary of processing results for this processor.
    */
-  private function chargeInstalmentsByProcessor(string $processorType, int $batchSize, int $maxRetryCount): array {
+  private function chargeInstalmentsByProcessor(string $processorType, int $batchSize, int $maxRetryCount, InstalmentRetrySchedule $retrySchedule): array {
     $summary = [
       'charged' => 0,
       'unconfirmed' => 0,
@@ -114,7 +131,7 @@ class InstalmentChargeService {
     ];
 
     // Step 1: Select contributions to charge.
-    $contributions = $this->getEligibleContributions($processorType, $batchSize, $maxRetryCount);
+    $contributions = $this->getEligibleContributions($processorType, $batchSize, $maxRetryCount, $retrySchedule);
 
     $this->logDebug('InstalmentChargeService::chargeInstalmentsByProcessor: Found eligible contributions', [
       'processorType' => $processorType,
@@ -131,7 +148,7 @@ class InstalmentChargeService {
     foreach ($contributions as $contrib) {
       $openTransaction = Manager::singleton()->getFrame();
       try {
-        $item = $this->claimContribution($contrib, $processorType);
+        $item = $this->claimContribution($contrib, $processorType, $retrySchedule);
         if ($item === NULL) {
           $summary['skipped']++;
           continue;
@@ -164,11 +181,13 @@ class InstalmentChargeService {
    *   Contribution record.
    * @param string $processorType
    *   Payment processor type name.
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule $retrySchedule
+   *   When failed instalments are tried again.
    *
    * @return \Civi\Paymentprocessingcore\DTO\ChargeInstalmentItem|null
    *   The item to charge, or NULL if the contribution can't be claimed.
    */
-  private function claimContribution(array $contrib, string $processorType): ?ChargeInstalmentItem {
+  private function claimContribution(array $contrib, string $processorType, InstalmentRetrySchedule $retrySchedule): ?ChargeInstalmentItem {
     // Extract typed values from contribution record.
     $contribId = is_int($contrib['id']) ? $contrib['id'] : 0;
     $totalAmount = is_float($contrib['total_amount']) ? $contrib['total_amount'] : 0.0;
@@ -176,19 +195,30 @@ class InstalmentChargeService {
 
     // Looked up here and not for the whole batch, as another run may have claimed it since this one started.
     $existingAttempt = PaymentAttemptBAO::findByContributionId($contribId);
-    $paymentAttemptId = $this->getOrCreatePaymentAttempt($contrib, $existingAttempt, $processorType);
-    if ($paymentAttemptId === NULL) {
-      return NULL;
+    $firstTry = $this->getFirstTry($existingAttempt, $contrib);
+    $retryNumber = 0;
+    if ($existingAttempt !== NULL && $existingAttempt['status'] === 'failed') {
+      $retryNumber = $this->claimRetry($existingAttempt, $contrib, $retrySchedule);
+      if ($retryNumber === NULL) {
+        return NULL;
+      }
+      $paymentAttemptId = self::toInt($existingAttempt['id']);
     }
+    else {
+      $paymentAttemptId = $this->getOrCreatePaymentAttempt($contrib, $existingAttempt, $processorType);
+      if ($paymentAttemptId === NULL) {
+        return NULL;
+      }
 
-    // Atomic transition pending -> processing.
-    if (!PaymentAttemptBAO::updateStatusAtomic($paymentAttemptId, 'pending', 'processing')) {
-      // Another worker claimed it.
-      $this->logDebug('InstalmentChargeService: Atomic transition failed', [
-        'contributionId' => $contribId,
-        'paymentAttemptId' => $paymentAttemptId,
-      ]);
-      return NULL;
+      // Atomic transition pending -> processing.
+      if (!PaymentAttemptBAO::updateStatusAtomic($paymentAttemptId, 'pending', 'processing')) {
+        // Another worker claimed it.
+        $this->logDebug('InstalmentChargeService: Atomic transition failed', [
+          'contributionId' => $contribId,
+          'paymentAttemptId' => $paymentAttemptId,
+        ]);
+        return NULL;
+      }
     }
 
     return new ChargeInstalmentItem(
@@ -200,7 +230,83 @@ class InstalmentChargeService {
       currency: is_string($contrib['currency']) ? $contrib['currency'] : '',
       paymentTokenId: is_int($contrib['payment_token_id']) ? $contrib['payment_token_id'] : 0,
       paymentProcessorId: is_int($contrib['payment_processor_id']) ? $contrib['payment_processor_id'] : 0,
+      retryNumber: $retryNumber,
+      nextRetryDate: $retrySchedule->getNextRetryDate($firstTry, 'now'),
     );
+  }
+
+  /**
+   * Claim a failed attempt whose retry is due, so no other run tries it again.
+   *
+   * @param array<string, mixed> $attempt
+   *   The failed PaymentAttempt.
+   * @param array<string, mixed> $contrib
+   *   Contribution record.
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule $retrySchedule
+   *   When failed instalments are tried again.
+   *
+   * @return int|null
+   *   Number of the retry, or NULL if it isn't due or another run claimed it.
+   */
+  private function claimRetry(array $attempt, array $contrib, InstalmentRetrySchedule $retrySchedule): ?int {
+    $firstTry = $this->getFirstTry($attempt, $contrib);
+    $lastTry = $this->getLastTry($attempt, $contrib);
+    if (!$retrySchedule->isRetryDue($firstTry, $lastTry)) {
+      return NULL;
+    }
+
+    if (!PaymentAttemptBAO::startRetry(self::toInt($attempt['id']), self::toString($attempt['updated_date']))) {
+      $this->logDebug('InstalmentChargeService: Retry claimed by another run', [
+        'contributionId' => $contrib['id'],
+        'paymentAttemptId' => $attempt['id'],
+      ]);
+      return NULL;
+    }
+
+    // The count is of instalments that failed in a row, not of tries: otherwise the retries of one
+    // instalment would stop the whole recurring contribution. If this try fails, it is added again.
+    \CRM_Core_DAO::executeQuery(
+      'UPDATE civicrm_contribution_recur SET failure_count = failure_count - 1 WHERE id = %1 AND failure_count > 0',
+      [1 => [self::toInt($contrib['contribution_recur_id']), 'Integer']]
+    );
+
+    return $retrySchedule->getNextRetryNumber($firstTry, $lastTry);
+  }
+
+  /**
+   * Get the date of the first try of an instalment.
+   *
+   * "Pay now" can create the attempt before the instalment is due, and the job doesn't try it before that.
+   *
+   * @param array<string, mixed>|null $attempt
+   *   The PaymentAttempt, or NULL if the instalment was not tried yet.
+   * @param array<string, mixed> $contrib
+   *   Contribution record.
+   *
+   * @return string
+   *   Date and time.
+   */
+  private function getFirstTry(?array $attempt, array $contrib): string {
+    if ($attempt === NULL) {
+      return date('Y-m-d H:i:s');
+    }
+
+    return max(self::toString($attempt['created_date']), self::toString($contrib['receive_date']));
+  }
+
+  /**
+   * Get the date of the last try of an instalment.
+   *
+   * @param array<string, mixed> $attempt
+   *   The PaymentAttempt. It is not changed any more after it has failed.
+   * @param array<string, mixed> $contrib
+   *   Contribution record.
+   *
+   * @return string
+   *   Date and time.
+   */
+  private function getLastTry(array $attempt, array $contrib): string {
+    return max(self::toString($attempt['updated_date']), $this->getFirstTry($attempt, $contrib));
   }
 
   /**
@@ -240,7 +346,8 @@ class InstalmentChargeService {
    * - Parent recurring: status != Cancelled, payment_token_id IS NOT NULL
    * - contribution_recur.failure_count <= max_retry_count
    * - Contact is not deceased and not in the trash
-   * - No PaymentAttempt with status IN ('processing', 'completed', 'failed', 'cancelled')
+   * - No PaymentAttempt with status IN ('processing', 'completed', 'cancelled')
+   * - No failed PaymentAttempt, unless its next retry is due
    * - Filter by payment_processor_type.name = processorType
    *
    * @param string $processorType
@@ -249,13 +356,15 @@ class InstalmentChargeService {
    *   Maximum number of records to return.
    * @param int $maxRetryCount
    *   Maximum failure count allowed.
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule|null $retrySchedule
+   *   When failed instalments are tried again. NULL for the default days.
    *
    * @return array<int, array<string, mixed>>
    *   Array of contribution records.
    */
-  public function getEligibleContributions(string $processorType, int $batchSize, int $maxRetryCount): array {
+  public function getEligibleContributions(string $processorType, int $batchSize, int $maxRetryCount, ?InstalmentRetrySchedule $retrySchedule = NULL): array {
     // Get contribution IDs that have blocking PaymentAttempts.
-    $blockingAttemptContribIds = $this->getContributionIdsWithBlockingAttempts();
+    $blockingAttemptContribIds = $this->getContributionIdsWithBlockingAttempts($retrySchedule ?? new InstalmentRetrySchedule(self::DEFAULT_RETRY_DAYS));
 
     // Use API4 with explicit joins for multi-level relationships.
     // Implicit FK paths don't work reliably for 4+ level deep joins.
@@ -266,6 +375,7 @@ class InstalmentChargeService {
         'total_amount',
         'paid_amount',
         'currency',
+        'receive_date',
         'contribution_recur_id',
         'cr.payment_token_id',
         'pt.payment_processor_id'
@@ -338,6 +448,7 @@ class InstalmentChargeService {
         'contact_id' => $contactId,
         'total_amount' => $totalAmount,
         'currency' => $currency,
+        'receive_date' => strval($contrib['receive_date'] ?? ''),
         'contribution_recur_id' => $recurId,
         'paid_amount' => $paidAmount,
         'payment_token_id' => $tokenId,
@@ -351,13 +462,16 @@ class InstalmentChargeService {
   /**
    * Get contribution IDs that have blocking PaymentAttempts.
    *
-   * A blocking attempt is one that is not pending. Failed ones are not charged again, so they must
-   * not take up places in the batch either.
+   * A blocking attempt is one that is not pending, and not a failed one whose retry is due. The others
+   * are not charged, so they must not take up places in the batch either.
+   *
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule $retrySchedule
+   *   When failed instalments are tried again.
    *
    * @return array<int>
    *   Array of contribution IDs.
    */
-  private function getContributionIdsWithBlockingAttempts(): array {
+  private function getContributionIdsWithBlockingAttempts(InstalmentRetrySchedule $retrySchedule): array {
     $attempts = \Civi\Api4\PaymentAttempt::get(FALSE)
       ->addSelect('contribution_id')
       ->addWhere('status', 'IN', ['processing', 'completed', 'failed', 'cancelled'])
@@ -373,7 +487,62 @@ class InstalmentChargeService {
       }
     }
 
+    return array_values(array_diff($ids, $this->getContributionIdsToRetry($retrySchedule)));
+  }
+
+  /**
+   * Get contribution IDs that failed and whose next retry is due.
+   *
+   * @param \Civi\Paymentprocessingcore\Helper\InstalmentRetrySchedule $retrySchedule
+   *   When failed instalments are tried again.
+   *
+   * @return array<int>
+   *   Array of contribution IDs.
+   */
+  private function getContributionIdsToRetry(InstalmentRetrySchedule $retrySchedule): array {
+    $oldestLastTry = $retrySchedule->getOldestLastTry();
+    if ($oldestLastTry === NULL) {
+      return [];
+    }
+
+    $attempts = \Civi\Api4\PaymentAttempt::get(FALSE)
+      ->addSelect('contribution_id', 'created_date', 'updated_date', 'contribution_id.receive_date')
+      ->addWhere('status', '=', 'failed')
+      ->addClause('OR', ['updated_date', '>=', $oldestLastTry], ['contribution_id.receive_date', '>=', $oldestLastTry])
+      ->execute();
+
+    $ids = [];
+    foreach ($attempts as $attempt) {
+      if (!is_array($attempt)) {
+        continue;
+      }
+      $contrib = ['receive_date' => $attempt['contribution_id.receive_date'] ?? ''];
+      if ($retrySchedule->isRetryDue($this->getFirstTry($attempt, $contrib), $this->getLastTry($attempt, $contrib))) {
+        $ids[] = self::toInt($attempt['contribution_id'] ?? 0);
+      }
+    }
+
     return $ids;
+  }
+
+  /**
+   * Cast a value from a database record to int.
+   *
+   * @param mixed $value
+   *   The value.
+   */
+  private static function toInt($value): int {
+    return is_numeric($value) ? (int) $value : 0;
+  }
+
+  /**
+   * Cast a value from a database record to string.
+   *
+   * @param mixed $value
+   *   The value.
+   */
+  private static function toString($value): string {
+    return is_scalar($value) ? (string) $value : '';
   }
 
   /**

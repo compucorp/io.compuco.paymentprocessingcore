@@ -647,6 +647,41 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests that a payment starts the count of failures again, unless there were too many of them.
+   *
+   * @dataProvider provideFailureCounts
+   */
+  public function testPaymentResetsFailureCount(int $failureCount, int $expectedFailureCount, string $jobParameters): void {
+    \CRM_Core_DAO::executeQuery("UPDATE civicrm_job SET parameters = %1 WHERE api_entity = 'InstalmentCharge'", [1 => [$jobParameters, 'String']]);
+    $this->assertGreaterThan(0, (int) \CRM_Core_DAO::singleValueQuery("SELECT COUNT(*) FROM civicrm_job WHERE api_entity = 'InstalmentCharge'"));
+    $recurId = $this->createRecurringContribution(NULL);
+    ContributionRecur::update(FALSE)
+      ->addWhere('id', '=', $recurId)
+      ->addValue('failure_count', $failureCount)
+      ->execute();
+
+    $this->service->complete($this->createPendingContribution(100.00, NULL, $recurId), 'ch_test_reset', NULL, FALSE);
+
+    $recur = ContributionRecur::get(FALSE)->addSelect('failure_count')->addWhere('id', '=', $recurId)->execute()->single();
+    $this->assertSame($expectedFailureCount, $recur['failure_count']);
+  }
+
+  /**
+   * Provides the failure count before and after a payment, and the parameters of the charge job.
+   *
+   * @return array<string, array{int, int, string}>
+   */
+  public function provideFailureCounts(): array {
+    return [
+      'some failures' => [3, 0, "processor_type=Stripe Connect\nmax_retry_count=3"],
+      'so many that it is not charged any more' => [4, 4, "processor_type=Stripe Connect\nmax_retry_count=3"],
+      'the site allows more failures' => [4, 0, "processor_type=Stripe Connect\nmax_retry_count=5"],
+      'the site allows fewer failures' => [3, 3, "processor_type=Stripe Connect\nmax_retry_count=2"],
+      'the job has no maximum' => [3, 0, 'processor_type=Stripe Connect'],
+    ];
+  }
+
+  /**
    * Tests service is accessible via container.
    */
   public function testServiceAccessibleViaContainer(): void {

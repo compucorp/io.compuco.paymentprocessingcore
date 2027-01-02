@@ -323,6 +323,150 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   }
 
   /**
+   * Tests that an instalment that keeps failing is tried again after 3, 5 and 7 days, and then left alone.
+   */
+  public function testRetriesAFailedInstalmentOnTheRightDays(): void {
+    $fixtures = $this->createTestFixtures(['receive_date' => date('Y-m-d')]);
+    $this->processor = $this->failEveryCharge();
+
+    $tries = [];
+    for ($day = 0; $day <= 40; $day++) {
+      foreach ($this->chargeTwiceInADay() as $item) {
+        $tries[] = [$day, $item->retryNumber, $item->nextRetryDate];
+      }
+      $this->moveBackOneDay();
+    }
+
+    $this->assertSame([
+      [0, 0, date('Y-m-d', (int) strtotime('+3 days'))],
+      [3, 1, date('Y-m-d', (int) strtotime('+5 days'))],
+      [8, 2, date('Y-m-d', (int) strtotime('+7 days'))],
+      [15, 3, NULL],
+    ], $tries);
+    $this->assertSame('failed', $this->getAttemptStatus((int) $fixtures['contribution_id']));
+    // One instalment failed, however often it was tried. So the next ones are still charged.
+    $this->assertSame(1, $this->getFailureCount((int) $fixtures['recur_id']));
+  }
+
+  /**
+   * Tests that a retry starts without the payment ID of the payment that failed.
+   */
+  public function testRetryForgetsTheFailedPayment(): void {
+    $fixtures = $this->createFailedInstalment(3, 3);
+
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $attempt = PaymentAttemptBAO::findByContributionId((int) $fixtures['contribution_id']);
+    $this->assertIsArray($attempt);
+    $this->assertSame('processing', $attempt['status']);
+    $this->assertEmpty($attempt['processor_payment_id'] ?? NULL);
+    $this->assertSame(0, $this->getFailureCount((int) $fixtures['recur_id']));
+  }
+
+  /**
+   * Tests which failed instalments are not tried again.
+   *
+   * @dataProvider failedInstalmentsNotToRetry
+   *
+   * @param int $firstTryDaysAgo
+   *   Days since the first try.
+   * @param int $lastTryDaysAgo
+   *   Days since the last try.
+   * @param int $failureCount
+   *   Instalments of the recurring contribution that failed in a row.
+   * @param array<int> $retryDays
+   *   Days to wait before each retry.
+   */
+  public function testDoesNotRetry(int $firstTryDaysAgo, int $lastTryDaysAgo, int $failureCount, array $retryDays): void {
+    $fixtures = $this->createFailedInstalment($firstTryDaysAgo, $lastTryDaysAgo, $failureCount);
+
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3, $retryDays);
+
+    $this->assertCount(0, $this->capturedEvents);
+    $this->assertSame('failed', $this->getAttemptStatus((int) $fixtures['contribution_id']));
+    $this->assertSame($failureCount, $this->getFailureCount((int) $fixtures['recur_id']));
+  }
+
+  /**
+   * Provides the days since the first and the last try, the failure count, and the retry days.
+   *
+   * @return array<string, array{int, int, int, array<int>}>
+   */
+  public function failedInstalmentsNotToRetry(): array {
+    return [
+      'too early' => [2, 2, 1, [3, 5, 7]],
+      'too early for the second retry' => [7, 4, 1, [3, 5, 7]],
+      'failed long before retries existed' => [60, 60, 1, [3, 5, 7]],
+      'all retries made' => [22, 7, 1, [3, 5, 7]],
+      'too many instalments failed' => [3, 3, 4, [3, 5, 7]],
+      'no retries' => [3, 3, 1, []],
+    ];
+  }
+
+  /**
+   * Tests that the job takes its retry days from its parameters, and "3,5,7" without them.
+   *
+   * @dataProvider retryDaysOfTheJob
+   *
+   * @param array<string, string> $params
+   *   Parameters of the job.
+   * @param int $expectedCharges
+   *   How many times an instalment that failed 2 days ago, and one that failed 3 days ago, are tried again.
+   */
+  public function testJobTakesRetryDaysFromItsParameters(array $params, int $expectedCharges): void {
+    $this->createFailedInstalment(2, 2);
+    $this->createFailedInstalment(3, 3);
+
+    civicrm_api3('InstalmentCharge', 'run', $params + ['processor_type' => self::PROCESSOR_TYPE, 'batch_size' => 500]);
+
+    $this->assertCount($expectedCharges, $this->getSentContributionIds());
+  }
+
+  /**
+   * Provides the parameters of the job and the number of retries.
+   *
+   * @return array<string, array{array<string, string>, int}>
+   */
+  public function retryDaysOfTheJob(): array {
+    return [
+      'not set' => [[], 1],
+      'other days' => [['retry_days' => '2, 4'], 2],
+      'empty' => [['retry_days' => ''], 0],
+    ];
+  }
+
+  /**
+   * Tests that the job refuses retry days that are not whole days.
+   */
+  public function testJobRefusesWrongRetryDays(): void {
+    $this->expectException(\CRM_Core_Exception::class);
+    $this->expectExceptionMessage('retry_days must be whole numbers');
+
+    civicrm_api3('InstalmentCharge', 'run', ['processor_type' => self::PROCESSOR_TYPE, 'batch_size' => 500, 'retry_days' => '3,x']);
+  }
+
+  /**
+   * Tests that an instalment that two runs want to retry is charged once.
+   */
+  public function testSkipsARetryThatAnotherRunMade(): void {
+    $this->createFailedInstalment(5, 5);
+    $second = $this->createFailedInstalment(3, 3);
+    $this->processor = function () use ($second): void {
+      $attempt = PaymentAttemptBAO::findByContributionId((int) $second['contribution_id']);
+      if (is_array($attempt) && $attempt['status'] === 'failed') {
+        // The other run tries it again, and it fails again.
+        \CRM_Core_DAO::executeQuery('UPDATE civicrm_payment_attempt SET updated_date = NOW() WHERE id = %1', [1 => [$attempt['id'], 'Integer']]);
+      }
+    };
+
+    $result = $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    $this->assertCount(1, $this->capturedEvents);
+    $this->assertSame(1, $result['skipped']);
+    $this->assertSame('failed', $this->getAttemptStatus((int) $second['contribution_id']));
+  }
+
+  /**
    * Tests that a contact who died, or is in the trash, is not charged.
    *
    * @dataProvider contactsNotToCharge
@@ -771,6 +915,78 @@ class InstalmentChargeServiceTest extends \BaseHeadlessTest {
   // -------------------------------------------------------------------------
   // Helper methods
   // -------------------------------------------------------------------------
+
+  /**
+   * Get a processor that declines every charge.
+   */
+  private function failEveryCharge(): \Closure {
+    return function (ChargeInstalmentBatchEvent $event): void {
+      foreach ($event->getItems() as $item) {
+        PaymentAttemptBAO::updateStatus($item->paymentAttemptId, 'failed');
+        \CRM_Core_DAO::executeQuery(
+          'UPDATE civicrm_contribution_recur SET failure_count = COALESCE(failure_count, 0) + 1 WHERE id = %1',
+          [1 => [$item->recurringContributionId, 'Integer']]
+        );
+      }
+    };
+  }
+
+  /**
+   * Run the job twice, as it runs more than once a day.
+   *
+   * @return array<\Civi\Paymentprocessingcore\DTO\ChargeInstalmentItem>
+   *   What was sent to the processor.
+   */
+  private function chargeTwiceInADay(): array {
+    $this->capturedEvents = [];
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+    $this->service->chargeInstalments([self::PROCESSOR_TYPE], 500, 3);
+
+    return array_merge(...array_map(fn(ChargeInstalmentBatchEvent $event): array => array_values($event->getItems()), $this->capturedEvents));
+  }
+
+  /**
+   * Make everything a day older, as if a day went by.
+   */
+  private function moveBackOneDay(): void {
+    \CRM_Core_DAO::executeQuery('UPDATE civicrm_payment_attempt SET created_date = created_date - INTERVAL 1 DAY, updated_date = updated_date - INTERVAL 1 DAY');
+    \CRM_Core_DAO::executeQuery('UPDATE civicrm_contribution SET receive_date = receive_date - INTERVAL 1 DAY');
+  }
+
+  /**
+   * Create an instalment whose payment failed.
+   *
+   * @return array<string, int|null>
+   *   Fixture IDs.
+   */
+  private function createFailedInstalment(int $firstTryDaysAgo, int $lastTryDaysAgo, int $failureCount = 1): array {
+    $fixtures = $this->createTestFixtures([
+      'receive_date' => date('Y-m-d', (int) strtotime("-{$firstTryDaysAgo} days")),
+      'failure_count' => $failureCount,
+    ]);
+    PaymentAttemptBAO::create([
+      'contribution_id' => $fixtures['contribution_id'],
+      'contact_id' => $fixtures['contact_id'],
+      'processor_type' => 'dummy',
+      'processor_payment_id' => 'pay_failed_' . $fixtures['contribution_id'],
+      'status' => 'failed',
+    ]);
+    \CRM_Core_DAO::executeQuery(
+      'UPDATE civicrm_payment_attempt SET created_date = NOW() - INTERVAL %1 DAY, updated_date = NOW() - INTERVAL %2 DAY WHERE contribution_id = %3',
+      [1 => [$firstTryDaysAgo, 'Integer'], 2 => [$lastTryDaysAgo, 'Integer'], 3 => [$fixtures['contribution_id'], 'Integer']]
+    );
+
+    return $fixtures;
+  }
+
+  /**
+   * Get the failure count of a recurring contribution.
+   */
+  private function getFailureCount(int $recurId): int {
+    $count = \CRM_Core_DAO::singleValueQuery('SELECT failure_count FROM civicrm_contribution_recur WHERE id = %1', [1 => [$recurId, 'Integer']]);
+
+    return is_numeric($count) ? (int) $count : 0;
+  }
 
   /**
    * Get the contributions that were sent to the processor.

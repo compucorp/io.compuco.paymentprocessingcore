@@ -81,11 +81,50 @@ class ContributionCompletionService {
       $this->completeTransaction($contribution, $transactionId, $feeAmount, $sendReceipt, $paymentProcessorId);
     }
 
+    $this->resetFailureCount($contribution);
+
     return [
       'success' => TRUE,
       'contribution_id' => $contributionId,
       'already_completed' => !$isRecordedNow,
     ];
+  }
+
+  /**
+   * Start the recurring contribution's count of failures again, as it is the count since the last success.
+   *
+   * One that failed too often, and is not charged any more, stays like that. Otherwise everything that
+   * became due in the meantime would be charged at once.
+   *
+   * @param array $contribution Contribution data
+   *
+   * @phpstan-param array<string, mixed> $contribution
+   */
+  private function resetFailureCount(array $contribution): void {
+    $recurId = is_numeric($contribution['contribution_recur_id'] ?? NULL) ? (int) $contribution['contribution_recur_id'] : 0;
+    if ($recurId === 0) {
+      return;
+    }
+
+    \CRM_Core_DAO::executeQuery(
+      'UPDATE civicrm_contribution_recur SET failure_count = 0 WHERE id = %1 AND failure_count BETWEEN 1 AND %2',
+      [1 => [$recurId, 'Integer'], 2 => [$this->getMaxFailureCount(), 'Integer']]
+    );
+  }
+
+  /**
+   * Get the highest count of failures with which a recurring contribution is still charged.
+   *
+   * It is a parameter of the charge job, so each site can have its own.
+   */
+  private function getMaxFailureCount(): int {
+    $parameters = \CRM_Core_DAO::singleValueQuery(
+      "SELECT parameters FROM civicrm_job WHERE api_entity = 'InstalmentCharge' AND api_action = 'run' ORDER BY is_active DESC, id LIMIT 1"
+    );
+
+    return is_string($parameters) && preg_match('/^\s*max_retry_count\s*=\s*(\d+)/m', $parameters, $matches) === 1
+      ? (int) $matches[1]
+      : InstalmentChargeService::DEFAULT_MAX_RETRY_COUNT;
   }
 
   /**

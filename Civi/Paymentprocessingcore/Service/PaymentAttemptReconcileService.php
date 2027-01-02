@@ -110,7 +110,8 @@ class PaymentAttemptReconcileService {
    * @param string $processorType
    *   Payment processor type name (e.g., 'Stripe').
    * @param int $thresholdDays
-   *   Number of days an attempt must be stuck before selection.
+   *   Number of days an attempt must be stuck before selection. They are counted from the last change,
+   *   as an attempt is used again when a failed instalment is retried.
    * @param int $limit
    *   Maximum number of attempts to return.
    *
@@ -141,8 +142,8 @@ class PaymentAttemptReconcileService {
       )
       ->addWhere('status', '=', 'processing')
       ->addWhere('processor_type', '=', strtolower($processorType))
-      ->addWhere('created_date', '<', $cutoffDate)
-      ->addOrderBy('created_date', 'ASC')
+      ->addWhere('updated_date', '<', $cutoffDate)
+      ->addOrderBy('updated_date', 'ASC')
       ->setLimit($limit)
       ->execute();
 

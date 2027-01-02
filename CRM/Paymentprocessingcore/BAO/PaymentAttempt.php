@@ -182,4 +182,27 @@ class CRM_Paymentprocessingcore_BAO_PaymentAttempt extends CRM_Paymentprocessing
     return $result->count() > 0;
   }
 
+  /**
+   * Put a failed attempt back to processing for another try.
+   *
+   * The processor payment ID of the failed payment is removed, so a late message about that
+   * payment can't change the new try.
+   *
+   * It is one query, as two runs of the job that both start a retry would charge the contact twice.
+   *
+   * @param int $id Payment attempt ID
+   * @param string $updatedDate When the attempt failed
+   *
+   * @return bool TRUE if the retry was started, FALSE if the attempt was changed in the meantime
+   */
+  public static function startRetry(int $id, string $updatedDate): bool {
+    $dao = CRM_Core_DAO::executeQuery(
+      "UPDATE civicrm_payment_attempt SET status = 'processing', processor_payment_id = NULL
+        WHERE id = %1 AND status = 'failed' AND updated_date = %2",
+      [1 => [$id, 'Integer'], 2 => [$updatedDate, 'String']]
+    );
+
+    return $dao instanceof CRM_Core_DAO && $dao->affectedRows() > 0;
+  }
+
 }

@@ -217,9 +217,22 @@ class PaymentAttemptReconcileServiceTest extends \BaseHeadlessTest {
   }
 
   /**
-   * Tests that results are ordered by created_date ascending (oldest first).
+   * Tests that a retry that just started is not stuck, however old the first try is.
    */
-  public function testOrdersByCreatedDateAsc(): void {
+  public function testSkipsRetryThatJustStarted(): void {
+    $fixtures = $this->createStuckPaymentAttempt(['days_ago' => 10]);
+    \CRM_Core_DAO::executeQuery(
+      'UPDATE civicrm_payment_attempt SET updated_date = NOW() WHERE contribution_id = %1',
+      [1 => [$fixtures['contribution_id'], 'Integer']]
+    );
+
+    $this->assertCount(0, $this->service->getStuckAttempts(self::PROCESSOR_TYPE, 3, 100));
+  }
+
+  /**
+   * Tests that results are ordered by updated_date ascending (oldest first).
+   */
+  public function testOrdersByUpdatedDateAsc(): void {
     $newer = $this->createStuckPaymentAttempt([
       'processor_type' => 'dummy',
       'days_ago' => 4,
@@ -1055,7 +1068,7 @@ class PaymentAttemptReconcileServiceTest extends \BaseHeadlessTest {
    * @param array<string, mixed> $options
    *   Options:
    *   - processor_type: (string) e.g., 'dummy' (default: 'dummy')
-   *   - days_ago: (int) How many days ago to backdate created_date (default: 5)
+   *   - days_ago: (int) How many days ago to backdate the attempt (default: 5)
    *   - processor_payment_id: (string|null) Processor payment ID (default: null)
    *   - is_pay_later: (bool) Whether to mark contribution as pay-later (default: false)
    *   - failure_count: (int) Initial failure_count on recur (default: 0)
@@ -1097,7 +1110,7 @@ class PaymentAttemptReconcileServiceTest extends \BaseHeadlessTest {
     $attempt = PaymentAttemptBAO::create($attemptParams);
     $attemptId = $attempt !== NULL ? self::toInt($attempt->id) : 0;
 
-    // Backdate created_date (needed because threshold check uses created_date).
+    // Backdate the attempt (needed because threshold check uses updated_date).
     $this->backdatePaymentAttempt($chain['contribution_id'], $daysAgo);
 
     return [
@@ -1110,9 +1123,9 @@ class PaymentAttemptReconcileServiceTest extends \BaseHeadlessTest {
   }
 
   /**
-   * Backdate a PaymentAttempt's created_date.
+   * Backdate a PaymentAttempt.
    *
-   * Uses raw SQL to set the created_date for threshold testing.
+   * Uses raw SQL to set its dates for threshold testing.
    *
    * @param int $contributionId
    *   The contribution ID linked to the attempt.
@@ -1126,7 +1139,7 @@ class PaymentAttemptReconcileServiceTest extends \BaseHeadlessTest {
     }
     $backdatedDate = date('Y-m-d H:i:s', $timestamp);
     \CRM_Core_DAO::executeQuery(
-      'UPDATE civicrm_payment_attempt SET created_date = %1 WHERE contribution_id = %2',
+      'UPDATE civicrm_payment_attempt SET created_date = %1, updated_date = %1 WHERE contribution_id = %2',
       [
         1 => [$backdatedDate, 'String'],
         2 => [$contributionId, 'Integer'],

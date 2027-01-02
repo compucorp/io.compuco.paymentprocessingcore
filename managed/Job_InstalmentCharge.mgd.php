@@ -13,6 +13,8 @@
  *   subscribers will actually process charges.
  * - batch_size: Max contributions per processor type (required)
  * - max_retry_count: Skip recurring if failure_count exceeds this (default: 3)
+ * - retry_days: Days to wait before each retry of a failed instalment (default: 3,5,7).
+ *   Not in the parameters below, as changing them here would overwrite each site's own settings.
  *
  * @see api/v3/InstalmentCharge/Run.php
  */
