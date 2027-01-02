@@ -108,8 +108,23 @@ class ContributionCompletionService {
 
     \CRM_Core_DAO::executeQuery(
       'UPDATE civicrm_contribution_recur SET failure_count = 0 WHERE id = %1 AND failure_count BETWEEN 1 AND %2',
-      [1 => [$recurId, 'Integer'], 2 => [InstalmentChargeService::DEFAULT_MAX_RETRY_COUNT, 'Integer']]
+      [1 => [$recurId, 'Integer'], 2 => [$this->getMaxFailureCount(), 'Integer']]
     );
+  }
+
+  /**
+   * Get the highest count of failures with which a recurring contribution is still charged.
+   *
+   * It is a parameter of the charge job, so each site can have its own.
+   */
+  private function getMaxFailureCount(): int {
+    $parameters = \CRM_Core_DAO::singleValueQuery(
+      "SELECT parameters FROM civicrm_job WHERE api_entity = 'InstalmentCharge' AND api_action = 'run' ORDER BY is_active DESC, id LIMIT 1"
+    );
+
+    return is_string($parameters) && preg_match('/^\s*max_retry_count\s*=\s*(\d+)/m', $parameters, $matches) === 1
+      ? (int) $matches[1]
+      : InstalmentChargeService::DEFAULT_MAX_RETRY_COUNT;
   }
 
   /**

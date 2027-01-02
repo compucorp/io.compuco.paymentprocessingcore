@@ -651,7 +651,9 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
    *
    * @dataProvider provideFailureCounts
    */
-  public function testPaymentResetsFailureCount(int $failureCount, int $expectedFailureCount): void {
+  public function testPaymentResetsFailureCount(int $failureCount, int $expectedFailureCount, string $jobParameters): void {
+    \CRM_Core_DAO::executeQuery("UPDATE civicrm_job SET parameters = %1 WHERE api_entity = 'InstalmentCharge'", [1 => [$jobParameters, 'String']]);
+    $this->assertGreaterThan(0, (int) \CRM_Core_DAO::singleValueQuery("SELECT COUNT(*) FROM civicrm_job WHERE api_entity = 'InstalmentCharge'"));
     $recurId = $this->createRecurringContribution(NULL);
     ContributionRecur::update(FALSE)
       ->addWhere('id', '=', $recurId)
@@ -665,14 +667,17 @@ class ContributionCompletionServiceTest extends \BaseHeadlessTest {
   }
 
   /**
-   * Provides the failure count before and after a payment.
+   * Provides the failure count before and after a payment, and the parameters of the charge job.
    *
-   * @return array<string, array{int, int}>
+   * @return array<string, array{int, int, string}>
    */
   public function provideFailureCounts(): array {
     return [
-      'some failures' => [3, 0],
-      'so many that it is not charged any more' => [4, 4],
+      'some failures' => [3, 0, "processor_type=Stripe Connect\nmax_retry_count=3"],
+      'so many that it is not charged any more' => [4, 4, "processor_type=Stripe Connect\nmax_retry_count=3"],
+      'the site allows more failures' => [4, 0, "processor_type=Stripe Connect\nmax_retry_count=5"],
+      'the site allows fewer failures' => [3, 3, "processor_type=Stripe Connect\nmax_retry_count=2"],
+      'the job has no maximum' => [3, 0, 'processor_type=Stripe Connect'],
     ];
   }
 
